@@ -88,6 +88,11 @@ type Paired struct {
 	stopHealthy func() // v2 waiting-slot uptime transfers to the paired session
 }
 
+var (
+	errInvalidJSON  = errors.New("invalid configuration JSON")
+	errTrailingJSON = errors.New("unexpected trailing configuration")
+)
+
 func privateJSON(path string, value any) error {
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
@@ -100,6 +105,9 @@ func privateJSON(path string, value any) error {
 	defer os.Remove(file.Name())
 	if err = file.Chmod(0600); err == nil {
 		_, err = file.Write(append(data, '\n'))
+	}
+	if err == nil {
+		err = file.Sync()
 	}
 	if closeErr := file.Close(); err == nil {
 		err = closeErr
@@ -118,11 +126,11 @@ func readJSON(path string, value any) error {
 	d := json.NewDecoder(io.LimitReader(f, 1024*1024))
 	d.DisallowUnknownFields()
 	if err = d.Decode(value); err != nil {
-		return errors.New("invalid configuration JSON")
+		return errInvalidJSON
 	}
 	var extra any
 	if d.Decode(&extra) != io.EOF {
-		return errors.New("unexpected trailing configuration")
+		return errTrailingJSON
 	}
 	return nil
 }

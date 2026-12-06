@@ -235,3 +235,76 @@ func TestReconnectLimitFlapsKeepLongTierAndExternalStartWakes(t *testing.T) {
 		}
 	})
 }
+
+func TestReconnectLimitRecoversFromCorruptOrZeroByteStateFiles(t *testing.T) {
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{"zero-byte", nil},
+		{"nul-bytes", make([]byte, 64)},
+		{"truncated-json", []byte(`{"firstFailure": "2026-12-06T21:26:11Z"`)},
+		{"trailing-garbage", []byte(`{"stopped": false} trailing`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			dir := filepath.Join(base, "public-host")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			// Ensure manual stop intent in connection-plan.json is untouched.
+			if err := privateJSON(filepath.Join(base, "connection-plan.json"), connectionPlan{Version: 1, Role: "host", Resume: false}); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(dir, "reconnect-ssh.json")
+			if err := os.WriteFile(file, tc.body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			c := &Config{path: filepath.Join(dir, "config.json")}
+			b := budgetFor(c, "ssh")
+			if _, _, err := b.attempt(context.Background()); err != nil {
+				t.Fatalf("corrupt reconnect state blocked recovery: %v", err)
+			}
+			var saved reconnectState
+			if err := readJSON(file, &saved); err != nil {
+				t.Fatalf("corrupt state file was not repaired on disk: %v", err)
+			}
+			p, err := readConnectionPlan(base)
+			if err != nil || p.Resume {
+				t.Fatalf("manual stop plan changed: err=%v resume=%v", err, p.Resume)
+			}
+		})
+	}
+}
+
+func TestReconnectLimitAwaitRepairsCorruptFileAndHandlesRemoval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "reconnect-ssh.json")
+		b := &reconnectBudget{file: file}
+		b.state = reconnectState{FirstFailure: time.Now(), Delay: 4 * time.Hour, TierAttempts: 3, NextAttempt: time.Now().Add(4 * time.Hour)}
+		b.saveLocked()
+
+		// Corrupt the file while awaiting; worker must self-heal instead of stopping.
+		if err := os.WriteFile(file, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, _, err := b.attempt(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("corrupt file during await caused unexpected error: %v", err)
+		}
+		var repaired reconnectState
+		if err := readJSON(file, &repaired); err != nil || repaired.Delay != 4*time.Hour {
+			t.Fatalf("corrupt file was not rewritten with active backoff: err=%v state=%+v", err, repaired)
+		}
+
+		// Removing the file wakes awaiting worker cleanly without RECONNECT_STATE_UNAVAILABLE.
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := b.attempt(context.Background()); err != nil {
+			t.Fatalf("removed state file failed instead of waking: %v", err)
+		}
+	})
+}

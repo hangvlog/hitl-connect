@@ -208,6 +208,9 @@ func privateText(path, text string) error {
 	if err = f.Chmod(0600); err == nil {
 		_, err = io.WriteString(f, text)
 	}
+	if err == nil {
+		err = f.Sync()
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}

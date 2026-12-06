@@ -38,6 +38,10 @@ type reconnectBudget struct {
 
 var reconnectBudgets sync.Map
 
+func isCorruptReconnectJSON(err error) bool {
+	return errors.Is(err, errInvalidJSON) || errors.Is(err, errTrailingJSON)
+}
+
 func budgetFor(c *Config, channel string) *reconnectBudget {
 	key := c.path + "\x00" + channel
 	file := ""
@@ -54,6 +58,14 @@ func budgetFor(c *Config, channel string) *reconnectBudget {
 		b.loadErr = readJSON(file, &b.state)
 		if os.IsNotExist(b.loadErr) {
 			b.loadErr = nil
+		} else if isCorruptReconnectJSON(b.loadErr) {
+			// Unexpected power loss or hard reset can leave a zero-byte or truncated
+			// backoff file on NTFS. Recover by clearing only the backoff clock;
+			// connection-plan.json still preserves explicit user stop/resume intent.
+			fmt.Fprintf(os.Stderr, "reconnect state corrupt (%s), resetting: %v\n", filepath.Base(file), b.loadErr)
+			b.state = reconnectState{}
+			b.loadErr = nil
+			b.saveLocked()
 		}
 		// Old automatic-stop files are no longer an outage policy. The separate
 		// connection plan still preserves explicit user stop/resume intent.
@@ -153,7 +165,19 @@ func (b *reconnectBudget) await(ctx context.Context) error {
 		if b.file != "" && !b.state.NextAttempt.IsZero() {
 			var saved reconnectState
 			if err := readJSON(b.file, &saved); err != nil {
-				b.loadErr = err
+				if os.IsNotExist(err) {
+					b.epoch++
+					b.state = reconnectState{}
+					b.stopHealthyTimerLocked()
+					if b.relay != "" {
+						retryGate(b.relay).healthy()
+					}
+				} else if isCorruptReconnectJSON(err) {
+					fmt.Fprintf(os.Stderr, "reconnect state corrupt during await (%s), rewriting: %v\n", filepath.Base(b.file), err)
+					b.saveLocked()
+				} else {
+					b.loadErr = err
+				}
 			} else if saved.FirstFailure.IsZero() && saved.NextAttempt.IsZero() {
 				b.epoch++
 				b.state = saved
